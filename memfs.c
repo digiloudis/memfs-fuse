@@ -1,4 +1,3 @@
-
 #define FUSE_USE_VERSION 26
 
 #include <fuse.h>
@@ -14,6 +13,7 @@
 #include "node.h"
 #include "dir.h"
 #include "statistics.h"
+#include "locks.h"
 
 #define BLOCKSIZE 4096
 
@@ -26,6 +26,7 @@
 
 struct filesystem {
   struct node *root;
+  struct mutex lock;
 };
 
 struct filehandle {
@@ -115,91 +116,7 @@ static int createentry(const char *path, mode_t mode, struct node **node) {
   return 0;
 }
 
-
-//
-// Filesystem entry points
-//
-
-static int memfs_getattr(const char *path, struct stat *stbuf) {
-  struct node *node;
-  if(!getnodebypath(path, &the_fs, &node)) {
-    return -errno;
-  }
-
-  stbuf->st_mode   = node->vstat.st_mode;
-  stbuf->st_nlink  = node->vstat.st_nlink;
-  stbuf->st_size   = node->vstat.st_size;
-  stbuf->st_blocks = node->vstat.st_blocks;
-  stbuf->st_uid    = node->vstat.st_uid;
-  stbuf->st_gid    = node->vstat.st_gid;
-  stbuf->st_mtime  = node->vstat.st_mtime;
-  stbuf->st_atime  = node->vstat.st_atime;
-  stbuf->st_ctime  = node->vstat.st_ctime;
-
-  // Directories contain the implicit hardlink '.'
-  if(S_ISDIR(node->vstat.st_mode)) {
-    stbuf->st_nlink++;
-  }
-
-  return 0;
-}
-
-static int memfs_readlink(const char *path, char *buf, size_t size) {
-  struct node *node;
-  if(!getnodebypath(path, &the_fs, &node)) {
-    return -errno;
-  }
-
-  if(!S_ISLNK(node->vstat.st_mode)) {
-    return -ENOLINK;
-  }
-
-  // Fuse breaks compatibility with other readlink() implementations as we cannot use the return
-  // value to indicate how many bytes were written. Instead, we need to null-terminate the string,
-  // unless the buffer is not large enough to hold the path. In that case, fuse will null-terminate
-  // the string before passing it on.
-
-  if(node->vstat.st_size > size) {
-    memcpy(buf, node->data, size);
-  } else {
-    strcpy(buf, node->data);
-  }
-
-  return 0;
-}
-
-static int memfs_readdir(const char *path, void *buf, fuse_fill_dir_t filler, off_t offset, struct fuse_file_info *fi) {
-  struct node *dir;
-  if(!getnodebypath(path, &the_fs, &dir)) {
-    return -errno;
-  }
-
-  if(!S_ISDIR(dir->vstat.st_mode)) {
-    return -ENOTDIR;
-  }
-
-  filler(buf, ".",  &dir->vstat, 0);
-  if(dir == the_fs.root) {
-    filler(buf, "..", NULL, 0);
-  } else {
-    char *parent_path = safe_dirname(path);
-    struct node *parent;
-    getnodebypath(parent_path, &the_fs, &parent);
-    free(parent_path);
-    filler(buf, "..", &parent->vstat, 0);
-  }
-
-  struct direntry *entry = dir->data;
-  while(entry != NULL) {
-    if(filler(buf, entry->name, &entry->node->vstat, 0))
-      break;
-    entry = entry->next;
-  }
-
-  return 0;
-}
-
-static int memfs_mknod(const char *path, mode_t mode, dev_t rdev) {
+static int memfs_mknod_locked(const char *path, mode_t mode, dev_t rdev) {
   struct node *node;
   int res = createentry(path, mode, &node);
   if(res) return res;
@@ -215,18 +132,7 @@ static int memfs_mknod(const char *path, mode_t mode, dev_t rdev) {
   return 0;
 }
 
-static int memfs_mkdir(const char *path, mode_t mode) {
-  struct node *node;
-  int res = createentry(path, S_IFDIR | mode, &node);
-  if(res) return res;
-
-  // No entries
-  node->data = NULL;
-
-  return 0;
-}
-
-static int memfs_unlink(const char *path) {
+static int memfs_unlink_locked(const char *path) {
   char *dirpath, *name;
   struct node *dir, *node;
 
@@ -274,227 +180,7 @@ static int memfs_unlink(const char *path) {
   return 0;
 }
 
-static int memfs_rmdir(const char *path) {
-  char *dirpath, *name;
-  struct node *dir, *node;
-
-  // Find inode
-  if(!getnodebypath(path, &the_fs, &node)) {
-    return -errno;
-  }
-
-  if(!S_ISDIR(node->vstat.st_mode)) {
-    return -ENOTDIR;
-  }
-
-  // Check if directory is empty
-  if(node->data != NULL) {
-    return -ENOTEMPTY;
-  }
-
-  dirpath = safe_dirname(path);
-
-  // Find parent inode
-  if(!getnodebypath(dirpath, &the_fs, &dir)) {
-    free(dirpath);
-    return -errno;
-  }
-
-  free(dirpath);
-
-  name = safe_basename(path);
-
-  // Find directory entry in parent
-  if(!dir_remove(dir, name)) {
-    free(name);
-    return -errno;
-  }
-
-  free(name);
-
-  free(node);
-
-  return 0;
-}
-
-static int memfs_symlink(const char *from, const char *to) {
-  struct node *node;
-  int res = createentry(to, S_IFLNK | 0766, &node);
-  if(res) return res;
-
-  node->data = strdup(from);
-  node->vstat.st_size = strlen(from);
-
-  return 0;
-}
-
-// TODO: Adapt to description: https://linux.die.net/man/2/rename
-static int memfs_rename(const char *from, const char *to) {
-  char *fromdir, *fromnam, *todir, *tonam;
-  struct node *node, *fromdirnode, *todirnode;
-
-  if(!getnodebypath(from, &the_fs, &node)) {
-    return -errno;
-  }
-
-  fromdir = safe_dirname(from);
-
-  if(!getnodebypath(fromdir, &the_fs, &fromdirnode)) {
-    free(fromdir);
-    return -errno;
-  }
-
-  free(fromdir);
-
-  todir = safe_dirname(to);
-
-  if(!getnodebypath(todir, &the_fs, &todirnode)) {
-    free(todir);
-    return -errno;
-  }
-
-  free(todir);
-
-  tonam = safe_basename(to);
-
-  // TODO: When replacing, perform the same things as when unlinking
-  if(!dir_add_alloc(todirnode, tonam, node, 1)) {
-    free(tonam);
-    return -errno;
-  }
-
-  free(tonam);
-
-  fromnam = safe_basename(from);
-
-  if(!dir_remove(fromdirnode, fromnam)) {
-    free(fromnam);
-    return -errno;
-  }
-
-  free(fromnam);
-
-  return 0;
-}
-
-static int memfs_link(const char *from, const char *to) {
-  char *todir, *tonam;
-  struct node *node, *todirnode;
-
-  if(!getnodebypath(from, &the_fs, &node)) {
-    return -errno;
-  }
-
-  todir = safe_dirname(to);
-
-  if(!getnodebypath(todir, &the_fs, &todirnode)) {
-    free(todir);
-    return -errno;
-  }
-
-  free(todir);
-
-  tonam = safe_basename(to);
-
-  if(!dir_add_alloc(todirnode, tonam, node, 0)) {
-    free(tonam);
-    return -errno;
-  }
-
-  free(tonam);
-
-  return 0;
-}
-
-static int memfs_chmod(const char *path, mode_t mode) {
-  struct node *node;
-  if(!getnodebypath(path, &the_fs, &node)) {
-    return -errno;
-  }
-
-  mode_t mask = S_ISUID | S_ISGID | S_ISVTX |
-                S_IRUSR | S_IWUSR | S_IXUSR |
-                S_IRGRP | S_IWGRP | S_IXGRP |
-                S_IROTH | S_IWOTH | S_IXOTH;
-
-  node->vstat.st_mode = (node->vstat.st_mode & ~mask) | (mode & mask);
-
-  update_times(node, U_CTIME);
-
-  return 0;
-}
-
-static int memfs_chown(const char *path, uid_t uid, gid_t gid) {
-  struct node *node;
-  if(!getnodebypath(path, &the_fs, &node)) {
-    return -errno;
-  }
-
-  node->vstat.st_uid = uid;
-  node->vstat.st_gid = gid;
-
-  update_times(node, U_CTIME);
-
-  return 0;
-}
-
-static int memfs_utimens(const char *path, const struct timespec ts[2]) {
-  struct node *node;
-  if(!getnodebypath(path, &the_fs, &node)) {
-    return -errno;
-  }
-
-  node->vstat.st_atime = ts[0].tv_sec;
-  node->vstat.st_mtime = ts[1].tv_sec;
-
-  return 0;
-}
-
-static int memfs_truncate(const char *path, off_t size) {
-  struct node *node;
-  if(!getnodebypath(path, &the_fs, &node)) {
-    return -errno;
-  }
-
-  // Calculate new block count
-  blkcnt_t newblkcnt = (size + BLOCKSIZE - 1) / BLOCKSIZE;
-  blkcnt_t oldblkcnt = node->vstat.st_blocks;
-
-  if(oldblkcnt < newblkcnt) {
-    // Allocate additional memory
-    void *newdata = malloc(newblkcnt * BLOCKSIZE);
-    if(!newdata) {
-      return -ENOMEM;
-    }
-
-    memcpy(newdata, node->data, node->vstat.st_size);
-    free(node->data);
-    node->data = newdata;
-  } else if(oldblkcnt > newblkcnt) {
-    // Allocate new memory so we can free the unnecessarily large memory
-    void *newdata = malloc(newblkcnt * BLOCKSIZE);
-    if(!newdata) {
-      return -ENOMEM;
-    }
-
-    memcpy(newdata, node->data, size);
-    free(node->data);
-    node->data = newdata;
-  }
-
-  // Fill additional memory with zeroes
-  if(node->vstat.st_size < size) {
-          memset((char *) node->data + node->vstat.st_size, 0, size - node->vstat.st_size);
-  }
-
-  // Update file size
-  node->vstat.st_size = size;
-  node->vstat.st_blocks = newblkcnt;
-
-  return 0;
-}
-
-static int memfs_open(const char *path, struct fuse_file_info *fi) {
+static int memfs_open_locked(const char *path, struct fuse_file_info *fi) {
   struct node *node;
   fprintf(stderr, "[open] path: %s\n", path);
   if(!getnodebypath(path, &the_fs, &node)) {
@@ -523,32 +209,428 @@ static int memfs_open(const char *path, struct fuse_file_info *fi) {
   return 0;
 }
 
+//
+// Filesystem entry points
+//
+
+static int memfs_getattr(const char *path, struct stat *stbuf) {
+  mutex_lock(&the_fs.lock);
+  struct node *node;
+  if(!getnodebypath(path, &the_fs, &node)) {
+    mutex_unlock(&the_fs.lock);
+    return -errno;
+  }
+
+  stbuf->st_mode   = node->vstat.st_mode;
+  stbuf->st_nlink  = node->vstat.st_nlink;
+  stbuf->st_size   = node->vstat.st_size;
+  stbuf->st_blocks = node->vstat.st_blocks;
+  stbuf->st_uid    = node->vstat.st_uid;
+  stbuf->st_gid    = node->vstat.st_gid;
+  stbuf->st_mtime  = node->vstat.st_mtime;
+  stbuf->st_atime  = node->vstat.st_atime;
+  stbuf->st_ctime  = node->vstat.st_ctime;
+
+  // Directories contain the implicit hardlink '.'
+  if(S_ISDIR(node->vstat.st_mode)) {
+    stbuf->st_nlink++;
+  }
+
+  mutex_unlock(&the_fs.lock);
+  return 0;
+}
+
+static int memfs_readlink(const char *path, char *buf, size_t size) {
+  mutex_lock(&the_fs.lock);
+  struct node *node;
+  if(!getnodebypath(path, &the_fs, &node)) {
+    mutex_unlock(&the_fs.lock);
+    return -errno;
+  }
+
+  if(!S_ISLNK(node->vstat.st_mode)) {
+    mutex_unlock(&the_fs.lock);
+    return -ENOLINK;
+  }
+
+  // Fuse breaks compatibility with other readlink() implementations as we cannot use the return
+  // value to indicate how many bytes were written. Instead, we need to null-terminate the string,
+  // unless the buffer is not large enough to hold the path. In that case, fuse will null-terminate
+  // the string before passing it on.
+
+  if(node->vstat.st_size > size) {
+    memcpy(buf, node->data, size);
+  } else {
+    strcpy(buf, node->data);
+  }
+
+  mutex_unlock(&the_fs.lock);
+  return 0;
+}
+
+static int memfs_readdir(const char *path, void *buf, fuse_fill_dir_t filler, off_t offset, struct fuse_file_info *fi) {
+  mutex_lock(&the_fs.lock);
+  struct node *dir;
+  if(!getnodebypath(path, &the_fs, &dir)) {
+    mutex_unlock(&the_fs.lock);
+    return -errno;
+  }
+
+  if(!S_ISDIR(dir->vstat.st_mode)) {
+    mutex_unlock(&the_fs.lock);
+    return -ENOTDIR;
+  }
+
+  filler(buf, ".",  &dir->vstat, 0);
+  if(dir == the_fs.root) {
+    filler(buf, "..", NULL, 0);
+  } else {
+    char *parent_path = safe_dirname(path);
+    struct node *parent;
+    getnodebypath(parent_path, &the_fs, &parent);
+    free(parent_path);
+    filler(buf, "..", &parent->vstat, 0);
+  }
+
+  struct direntry *entry = dir->data;
+  while(entry != NULL) {
+    if(filler(buf, entry->name, &entry->node->vstat, 0))
+      break;
+    entry = entry->next;
+  }
+
+  mutex_unlock(&the_fs.lock);
+  return 0;
+}
+
+static int memfs_mknod(const char *path, mode_t mode, dev_t rdev) {
+  mutex_lock(&the_fs.lock);
+  int ret = memfs_mknod_locked(path, mode, rdev);
+  mutex_unlock(&the_fs.lock);
+  return ret;
+}
+
+static int memfs_mkdir(const char *path, mode_t mode) {
+  mutex_lock(&the_fs.lock);
+  struct node *node;
+  int res = createentry(path, S_IFDIR | mode, &node);
+  if(res) {
+    mutex_unlock(&the_fs.lock);
+    return res;
+  }
+
+  // No entries
+  node->data = NULL;
+
+  mutex_unlock(&the_fs.lock);
+  return 0;
+}
+
+static int memfs_unlink(const char *path) {
+  mutex_lock(&the_fs.lock);
+  int ret = memfs_unlink_locked(path);
+  mutex_unlock(&the_fs.lock);
+  return ret;
+}
+
+static int memfs_rmdir(const char *path) {
+  mutex_lock(&the_fs.lock);
+  char *dirpath, *name;
+  struct node *dir, *node;
+
+  // Find inode
+  if(!getnodebypath(path, &the_fs, &node)) {
+    mutex_unlock(&the_fs.lock);
+    return -errno;
+  }
+
+  if(!S_ISDIR(node->vstat.st_mode)) {
+    mutex_unlock(&the_fs.lock);
+    return -ENOTDIR;
+  }
+
+  // Check if directory is empty
+  if(node->data != NULL) {
+    mutex_unlock(&the_fs.lock);
+    return -ENOTEMPTY;
+  }
+
+  dirpath = safe_dirname(path);
+
+  // Find parent inode
+  if(!getnodebypath(dirpath, &the_fs, &dir)) {
+    free(dirpath);
+    mutex_unlock(&the_fs.lock);
+    return -errno;
+  }
+
+  free(dirpath);
+
+  name = safe_basename(path);
+
+  // Find directory entry in parent
+  if(!dir_remove(dir, name)) {
+    free(name);
+    mutex_unlock(&the_fs.lock);
+    return -errno;
+  }
+
+  free(name);
+
+  free(node);
+
+  mutex_unlock(&the_fs.lock);
+  return 0;
+}
+
+static int memfs_symlink(const char *from, const char *to) {
+  mutex_lock(&the_fs.lock);
+  struct node *node;
+  int res = createentry(to, S_IFLNK | 0766, &node);
+  if(res) {
+    mutex_unlock(&the_fs.lock);
+    return res;
+  }
+
+  node->data = strdup(from);
+  node->vstat.st_size = strlen(from);
+
+  mutex_unlock(&the_fs.lock);
+  return 0;
+}
+
+// TODO: Adapt to description: https://linux.die.net/man/2/rename
+static int memfs_rename(const char *from, const char *to) {
+  mutex_lock(&the_fs.lock);
+  char *fromdir, *fromnam, *todir, *tonam;
+  struct node *node, *fromdirnode, *todirnode;
+
+  if(!getnodebypath(from, &the_fs, &node)) {
+    mutex_unlock(&the_fs.lock);
+    return -errno;
+  }
+
+  fromdir = safe_dirname(from);
+
+  if(!getnodebypath(fromdir, &the_fs, &fromdirnode)) {
+    free(fromdir);
+    mutex_unlock(&the_fs.lock);
+    return -errno;
+  }
+
+  free(fromdir);
+
+  todir = safe_dirname(to);
+
+  if(!getnodebypath(todir, &the_fs, &todirnode)) {
+    free(todir);
+    mutex_unlock(&the_fs.lock);
+    return -errno;
+  }
+
+  free(todir);
+
+  tonam = safe_basename(to);
+
+  // TODO: When replacing, perform the same things as when unlinking
+  if(!dir_add_alloc(todirnode, tonam, node, 1)) {
+    free(tonam);
+    mutex_unlock(&the_fs.lock);
+    return -errno;
+  }
+
+  free(tonam);
+
+  fromnam = safe_basename(from);
+
+  if(!dir_remove(fromdirnode, fromnam)) {
+    free(fromnam);
+    mutex_unlock(&the_fs.lock);
+    return -errno;
+  }
+
+  free(fromnam);
+
+  mutex_unlock(&the_fs.lock);
+  return 0;
+}
+
+static int memfs_link(const char *from, const char *to) {
+  mutex_lock(&the_fs.lock);
+  char *todir, *tonam;
+  struct node *node, *todirnode;
+
+  if(!getnodebypath(from, &the_fs, &node)) {
+    mutex_unlock(&the_fs.lock);
+    return -errno;
+  }
+
+  todir = safe_dirname(to);
+
+  if(!getnodebypath(todir, &the_fs, &todirnode)) {
+    free(todir);
+    mutex_unlock(&the_fs.lock);
+    return -errno;
+  }
+
+  free(todir);
+
+  tonam = safe_basename(to);
+
+  if(!dir_add_alloc(todirnode, tonam, node, 0)) {
+    free(tonam);
+    mutex_unlock(&the_fs.lock);
+    return -errno;
+  }
+
+  free(tonam);
+
+  mutex_unlock(&the_fs.lock);
+  return 0;
+}
+
+static int memfs_chmod(const char *path, mode_t mode) {
+  mutex_lock(&the_fs.lock);
+  struct node *node;
+  if(!getnodebypath(path, &the_fs, &node)) {
+    mutex_unlock(&the_fs.lock);
+    return -errno;
+  }
+
+  mode_t mask = S_ISUID | S_ISGID | S_ISVTX |
+                S_IRUSR | S_IWUSR | S_IXUSR |
+                S_IRGRP | S_IWGRP | S_IXGRP |
+                S_IROTH | S_IWOTH | S_IXOTH;
+
+  node->vstat.st_mode = (node->vstat.st_mode & ~mask) | (mode & mask);
+
+  update_times(node, U_CTIME);
+
+  mutex_unlock(&the_fs.lock);
+  return 0;
+}
+
+static int memfs_chown(const char *path, uid_t uid, gid_t gid) {
+  mutex_lock(&the_fs.lock);
+  struct node *node;
+  if(!getnodebypath(path, &the_fs, &node)) {
+    mutex_unlock(&the_fs.lock);
+    return -errno;
+  }
+
+  node->vstat.st_uid = uid;
+  node->vstat.st_gid = gid;
+
+  update_times(node, U_CTIME);
+
+  mutex_unlock(&the_fs.lock);
+  return 0;
+}
+
+static int memfs_utimens(const char *path, const struct timespec ts[2]) {
+  mutex_lock(&the_fs.lock);
+  struct node *node;
+  if(!getnodebypath(path, &the_fs, &node)) {
+    mutex_unlock(&the_fs.lock);
+    return -errno;
+  }
+
+  node->vstat.st_atime = ts[0].tv_sec;
+  node->vstat.st_mtime = ts[1].tv_sec;
+
+  mutex_unlock(&the_fs.lock);
+  return 0;
+}
+
+static int memfs_truncate(const char *path, off_t size) {
+  mutex_lock(&the_fs.lock);
+  struct node *node;
+  if(!getnodebypath(path, &the_fs, &node)) {
+    mutex_unlock(&the_fs.lock);
+    return -errno;
+  }
+
+  // Calculate new block count
+  blkcnt_t newblkcnt = (size + BLOCKSIZE - 1) / BLOCKSIZE;
+  blkcnt_t oldblkcnt = node->vstat.st_blocks;
+
+  if(oldblkcnt < newblkcnt) {
+    // Allocate additional memory
+    void *newdata = malloc(newblkcnt * BLOCKSIZE);
+    if(!newdata) {
+      mutex_unlock(&the_fs.lock);
+      return -ENOMEM;
+    }
+
+    memcpy(newdata, node->data, node->vstat.st_size);
+    free(node->data);
+    node->data = newdata;
+  } else if(oldblkcnt > newblkcnt) {
+    // Allocate new memory so we can free the unnecessarily large memory
+    void *newdata = malloc(newblkcnt * BLOCKSIZE);
+    if(!newdata) {
+      mutex_unlock(&the_fs.lock);
+      return -ENOMEM;
+    }
+
+    memcpy(newdata, node->data, size);
+    free(node->data);
+    node->data = newdata;
+  }
+
+  // Fill additional memory with zeroes
+  if(node->vstat.st_size < size) {
+          memset((char *) node->data + node->vstat.st_size, 0, size - node->vstat.st_size);
+  }
+
+  // Update file size
+  node->vstat.st_size = size;
+  node->vstat.st_blocks = newblkcnt;
+
+  mutex_unlock(&the_fs.lock);
+  return 0;
+}
+
+static int memfs_open(const char *path, struct fuse_file_info *fi) {
+  mutex_lock(&the_fs.lock);
+  int ret = memfs_open_locked(path, fi);
+  mutex_unlock(&the_fs.lock);
+  return ret;
+}
+
 static int memfs_create(const char *path, mode_t mode,
                         struct fuse_file_info *fi) {
     int ret;
     fprintf(stderr, "[create] path: %s\n", path);
+    mutex_lock(&the_fs.lock);
     
     /* Create a regular file */
-    ret = memfs_mknod(path, S_IFREG | mode, 0);
-    if (ret != 0)
-        return ret;
-
-    /* Open the newly created file */
-    ret = memfs_open(path, fi);
+    ret = memfs_mknod_locked(path, S_IFREG | mode, 0);
     if (ret != 0) {
-        /* Roll back creation if opening fails */
-        memfs_unlink(path);
+        mutex_unlock(&the_fs.lock);
         return ret;
     }
 
+    /* Open the newly created file */
+    ret = memfs_open_locked(path, fi);
+    if (ret != 0) {
+        /* Roll back creation if opening fails */
+        memfs_unlink_locked(path);
+        mutex_unlock(&the_fs.lock);
+        return ret;
+    }
+
+    mutex_unlock(&the_fs.lock);
     return 0;
 }
 
 static int memfs_read(const char *path, char *buf, size_t size, off_t offset, struct fuse_file_info *fi) {
+  mutex_lock(&the_fs.lock);
   struct filehandle *fh = (struct filehandle *) fi->fh;
 
   // Check whether the file was opened for reading
   if(!O_READ(fh->o_flags)) {
+    mutex_unlock(&the_fs.lock);
     return -EACCES;
   }
 
@@ -558,6 +640,7 @@ static int memfs_read(const char *path, char *buf, size_t size, off_t offset, st
 
   // Check whether offset is at or beyond the end of file
   if(offset >= filesize) {
+    mutex_unlock(&the_fs.lock);
     return 0;
   }
 
@@ -570,14 +653,17 @@ static int memfs_read(const char *path, char *buf, size_t size, off_t offset, st
 
   update_times(node, U_ATIME);
 
+  mutex_unlock(&the_fs.lock);
   return n;
 }
 
 static int memfs_write(const char *path, const char *buf, size_t size, off_t offset, struct fuse_file_info *fi) {
+  mutex_lock(&the_fs.lock);
   struct filehandle *fh = (struct filehandle *) fi->fh;
 
   // Check whether the file was opened for writing
   if(!O_WRITE(fh->o_flags)) {
+    mutex_unlock(&the_fs.lock);
     return -EACCES;
   }
 
@@ -590,6 +676,7 @@ static int memfs_write(const char *path, const char *buf, size_t size, off_t off
     // Allocate more memory
     void *newdata = malloc(req_blocks * BLOCKSIZE);
     if(!newdata) {
+      mutex_unlock(&the_fs.lock);
       return -ENOMEM;
     }
 
@@ -615,10 +702,12 @@ static int memfs_write(const char *path, const char *buf, size_t size, off_t off
 
   update_times(node, U_CTIME | U_MTIME);
 
+  mutex_unlock(&the_fs.lock);
   return size;
 }
 
 static int memfs_release(const char *path, struct fuse_file_info *fi) {
+  mutex_lock(&the_fs.lock);
   struct filehandle *fh = (struct filehandle *) fi->fh;
 
   // If the file was deleted but we could not free it due to open file descriptors,
@@ -633,6 +722,7 @@ static int memfs_release(const char *path, struct fuse_file_info *fi) {
   // Free "file handle"
   free(fh);
 
+  mutex_unlock(&the_fs.lock);
   return 0;
 }
 
@@ -676,8 +766,10 @@ int main(int argc, char *argv[]) {
 
   // Set root directory of filesystem
   the_fs.root = root;
+  mutex_init(&the_fs.lock);
 
   umask(0);
-  return fuse_main(argc, argv, &memfs_oper, NULL);
+  int ret = fuse_main(argc, argv, &memfs_oper, NULL);
+  mutex_destroy(&the_fs.lock);
+  return ret;
 }
-
