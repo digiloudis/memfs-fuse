@@ -5,6 +5,7 @@
 #include "dir.h"
 #include "node.h"
 #include "statistics.h"
+#include "locks.h"
 
 /* Recursive helper function */
 static void collect_node_statistics(
@@ -14,14 +15,19 @@ static void collect_node_statistics(
     if (node == NULL)
         return;
 
-    if (S_ISREG(node->vstat.st_mode)) {
+    rwmutex_read_lock(&node->lock);
+    mode_t mode = node->vstat.st_mode;
+    off_t size = node->vstat.st_size;
+    rwmutex_read_unlock(&node->lock);
+
+    if (S_ISREG(mode)) {
         stats->files++;
-        stats->total_bytes += node->vstat.st_size;
+        stats->total_bytes += size;
     }
-    else if (S_ISLNK(node->vstat.st_mode)) {
+    else if (S_ISLNK(mode)) {
         stats->symlinks++;
     }
-    else if (S_ISDIR(node->vstat.st_mode)) {
+    else if (S_ISDIR(mode)) {
         stats->directories++;
 
         struct direntry *entry =
