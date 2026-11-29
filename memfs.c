@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <sys/time.h>
 #include <libgen.h>
+#include <pthread.h>
 #include "node.h"
 #include "dir.h"
 #include "statistics.h"
@@ -752,6 +753,17 @@ static struct fuse_operations memfs_oper = {
 // Application entry point
 //
 
+static void *stats_thread(void *arg) {
+  while (1) {
+    sleep(5);
+    mutex_lock(&the_fs.lock);
+    collect_statistics(the_fs.root);
+    mutex_unlock(&the_fs.lock);
+  }
+
+  return NULL;
+}
+
 int main(int argc, char *argv[]) {
   // Initialize root directory
   struct node *root = malloc(sizeof(struct node));
@@ -767,6 +779,10 @@ int main(int argc, char *argv[]) {
   // Set root directory of filesystem
   the_fs.root = root;
   mutex_init(&the_fs.lock);
+
+  pthread_t tid;
+  pthread_create(&tid, NULL, stats_thread, NULL);
+  pthread_detach(tid);
 
   umask(0);
   int ret = fuse_main(argc, argv, &memfs_oper, NULL);
